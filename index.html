@@ -98,7 +98,8 @@ const URLS = {
   albums:   "https://docs.google.com/spreadsheets/d/e/2PACX-1vSFfN4a3gCTEovUTU2Gw0WSf3gIf34VSGb-k6HkBorPrbSaHbO9BxuJYRDJ-wPw1MBz4-cDgBH_tGCg/pub?gid=989696332&single=true&output=csv"
 };
 // Optional: free key from themoviedb.org lets the site fetch movie/TV posters automatically.
-// Album covers use Apple's free iTunes search (no key). Or add a "Poster URL" / "Cover URL" column to any tab.
+// Album covers use Apple's free iTunes search (no key) ONLY when the sheet's "Poster URL" cell is empty.
+// A valid https:// link in "Poster URL" (any tab) always overrides lookups. Text like "Not Found" is treated as empty.
 const TMDB_KEY = "";
 const MONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
 
@@ -132,16 +133,16 @@ const VIEWS = [["diary","Diary"],["movies","Movies"],["shows","TV Shows"],["albu
 function build(raw){
   D.movies = raw.movies.map(r => ({kind:"movie", title:pick(r,"Title"), sub:pick(r,"Director"), year:pick(r,"Year"), genre:pick(r,"Genre"),
     rating:num(pick(r,"Rating","Score")), date:toISO(pick(r,"Date Watched")), rewatch:/^(y|yes|true)/i.test(pick(r,"Rewatch")),
-    notes:pick(r,"Notes"), art:pick(r,"Poster URL","Poster","Cover URL","Image"), where:pick(r,"Where Watched")})).filter(x => x.title);
+    notes:pick(r,"Notes"), art:cleanUrl(pick(r,"Poster URL","Poster","Cover URL","Image")), where:pick(r,"Where Watched")})).filter(x => x.title);
   D.albums = raw.albums.map(r => ({kind:"album", title:pick(r,"Album","Title"), sub:pick(r,"Artist"), year:pick(r,"Year"), genre:pick(r,"Genre"),
     rating:num(pick(r,"Rating","Score")), date:toISO(pick(r,"Date Listened")), notes:pick(r,"Notes"),
-    fav:pick(r,"Favorite Track"), least:pick(r,"Least Favorite Track"), art:pick(r,"Cover URL","Cover","Poster URL","Image")})).filter(x => x.title);
+    fav:pick(r,"Favorite Track"), least:pick(r,"Least Favorite Track"), art:cleanUrl(pick(r,"Poster URL","Poster","Cover URL","Cover","Image"))})).filter(x => x.title);
   D.episodes = raw.episodes.map(r => ({kind:"ep", show:pick(r,"Show"), season:pick(r,"Season"), ep:pick(r,"Episode #","Episode Number","Ep"),
     title:pick(r,"Episode Title"), rating:num(pick(r,"Rating","Score")), date:toISO(pick(r,"Date Watched")), notes:pick(r,"Notes")})).filter(x => x.show);
   D.shows = raw.shows.map(r => {
     const s = {kind:"show", title:pick(r,"Title"), sub:pick(r,"Creator"), year:pick(r,"Year"), genre:pick(r,"Genre"), status:pick(r,"Status"),
       total:num(pick(r,"Total Episodes")), rated:num(pick(r,"Episodes Rated")), notes:pick(r,"Notes"),
-      art:pick(r,"Poster URL","Poster","Cover URL","Image"), score:num(pick(r,"Final Score"))};
+      art:cleanUrl(pick(r,"Poster URL","Poster","Cover URL","Image")), score:num(pick(r,"Final Score"))};
     s.eps = D.episodes.filter(e => e.show.toLowerCase() === s.title.toLowerCase())
       .sort((a,b) => (num(a.season)-num(b.season)) || (num(a.ep)-num(b.ep)));
     if (s.rated == null) s.rated = s.eps.length;                       // fall back to counting episode rows
@@ -164,28 +165,93 @@ function art(x, extra=""){
   const name = x.kind === "ep" ? x.show : x.title;
   const ini = name.split(/\s+/).slice(0,2).map(w => w[0]||"").join("").toUpperCase();
   const sq = (x.kind === "album" || extra.includes("sq")) ? " sq" : "";
-  return `<div class="art${sq} ${extra}" style="--g1:${g1};--g2:${g2}">${esc(ini)}${x.art ? `<img src="${esc(x.art)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}</div>`;
+  const look = (x.kind === "album" && !x.art && !x.done) ? ` data-aid="${x.aid}"` : "";   // marks cards waiting for a cover lookup
+  return `<div class="art${sq} ${extra}"${look} style="--g1:${g1};--g2:${g2}">${esc(ini)}${x.art ? imgTag(x.art) : ""}</div>`;
 }
-// Auto-fetch missing covers (cached in localStorage so each lookup happens once)
-async function findArt(x){
-  const key = "art:" + x.kind + ":" + x.title + ":" + x.sub; const c = localStorage.getItem(key); if (c) return c;
-  let url = "";
-  try {
-    if (x.kind === "album"){
-      const j = await (await fetch("https://itunes.apple.com/search?entity=album&limit=1&term=" + encodeURIComponent(x.sub + " " + x.title))).json();
-      url = (j.results[0]?.artworkUrl100 || "").replace("100x100","400x400");
-    } else if (TMDB_KEY){
-      const t = x.kind === "show" ? "tv" : "movie", y = x.kind === "show" ? "first_air_date_year" : "year";
-      const j = await (await fetch(`https://api.themoviedb.org/3/search/${t}?api_key=${TMDB_KEY}&query=${encodeURIComponent(x.title)}&${y}=${x.year||""}`)).json();
-      url = j.results?.[0]?.poster_path ? "https://image.tmdb.org/t/p/w342" + j.results[0].poster_path : "";
+// ---- Manual override check: only real http(s) links count; "Not Found", "N/A", blanks => empty ----
+const cleanUrl = v => /^https?:\/\//i.test(String(v||"").trim()) ? String(v).trim() : "";
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const imgTag = u => `<img src="${esc(u)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">`;
+
+/* ============ Album cover lookup (iTunes), verified + cached + paced ============ */
+const GAP_MS = 3200;       // pause between Apple requests (Apple allows roughly 20/min); raise if you ever see 403/429 errors
+const CK = "art2:";        // cache version prefix. Old "art:" entries may hold wrong covers, so they are purged on load.
+const ckey = x => CK + nrm(x.sub) + "|" + nrm(x.title);
+
+// Normalize for comparing: lowercase, drop accents + punctuation, "&" -> "and". Letters of any script (Korean, Japanese…) are kept.
+const nrm = s => String(s||"").normalize("NFKD").replace(/\p{M}/gu,"").toLowerCase().replace(/&/g," and ").replace(/[^\p{L}\p{N}\s]/gu," ").replace(/\s+/g," ").trim();
+// Edition noise iTunes adds to titles: "(Deluxe Edition)", "[Remastered]", "- EP", "- Single"
+const TAGS = /\s*[\(\[][^\)\]]*(deluxe|edition|version|remaster|expanded|bonus|anniversary|explicit|clean)[^\)\]]*[\)\]]|\s+-\s+(ep|single)\s*$/gi;
+const titleForms = t => [nrm(t) || String(t).toLowerCase().trim(), nrm(String(t).replace(TAGS,""))].filter(Boolean);
+const titleMatch = (a,b) => { const B = titleForms(b); return titleForms(a).some(x => B.includes(x)); };
+// "파란노을 [Parannoul]" -> ["파란노을 parannoul", "파란노을", "parannoul"] so either spelling can match
+function artistNames(s){
+  s = String(s||""); const out = [nrm(s)], m = s.match(/^(.*?)\s*[\[\(](.+?)[\]\)]\s*$/);
+  if (m) out.push(nrm(m[1]), nrm(m[2]));
+  return out.filter(Boolean);
+}
+const noThe = n => n.replace(/^the /,"");
+const credits = n => noThe(n).split(/\s+(?:and|feat|ft|featuring|with|x)\s+/).filter(Boolean);
+// Accept if a sheet name equals the credited artist, or all of its names are among the credited artists (collabs)
+function artistMatch(names, resultArtist){
+  const R = nrm(resultArtist), RP = credits(R);
+  return names.some(c => noThe(c) === noThe(R) || RP.includes(noThe(c)) || credits(c).every(p => RP.includes(p)));
+}
+// Returns a 600px cover URL only if BOTH artist and album match one of the top 10 results; otherwise "" (placeholder stays)
+async function lookup(x){
+  const latin = (String(x.sub).match(/[\[\(](.+?)[\]\)]/)||[])[1] || x.sub;   // search with the English name when one is given
+  const res = await fetch("https://itunes.apple.com/search?media=music&entity=album&limit=10&term=" + encodeURIComponent(latin + " " + x.title));
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const names = artistNames(x.sub), hit = ((await res.json()).results||[]).find(a => a.artworkUrl100 && artistMatch(names, a.artistName) && titleMatch(x.title, a.collectionName));
+  return hit ? hit.artworkUrl100.replace(/\d+x\d+bb/, "600x600bb") : "";
+}
+// Paint a finished lookup into every matching card already on screen (no full re-render)
+function setArt(x, url){
+  x.done = true; if (url) x.art = url;
+  document.querySelectorAll(`[data-aid="${x.aid}"]`).forEach(el => { el.removeAttribute("data-aid"); if (url) el.insertAdjacentHTML("beforeend", imgTag(url)); });
+}
+// One-at-a-time queue; failures (rate limit/offline) are retried later and never cached as misses
+const Q = {list:[], busy:false, seen:new Set()};
+function enqueue(x){ if (!x || x.art || x.done || Q.seen.has(x.aid)) return; Q.seen.add(x.aid); Q.list.push(x); pump(); }
+async function pump(){
+  if (Q.busy) return; Q.busy = true;
+  while (Q.list.length){
+    const x = Q.list.shift();
+    if (!document.querySelector(`[data-aid="${x.aid}"]`)){ Q.seen.delete(x.aid); continue; }   // scrolled/filtered away: skip, re-queue if it returns
+    try { const url = await lookup(x); localStorage.setItem(ckey(x), url || "-"); setArt(x, url); await sleep(GAP_MS); }
+    catch(e){ x.tries = (x.tries||0) + 1; if (x.tries < 3) Q.list.push(x); else Q.seen.delete(x.aid); await sleep(60000); }
+  }
+  Q.busy = false;
+}
+// Only albums that scroll near the viewport get looked up (so 2,300 albums never fire at once)
+let IO;
+function watchAlbums(){
+  const els = document.querySelectorAll("[data-aid]"); if (!els.length) return;
+  IO && IO.disconnect();
+  IO = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting){ IO.unobserve(e.target); enqueue(D.albums[+e.target.dataset.aid]); } }), {rootMargin:"400px"});
+  els.forEach(el => IO.observe(el));
+}
+// On load: number albums, purge old cache, and apply saved results instantly. Add ?refetch to the URL to clear the cache.
+function applyCache(){
+  const keys = Object.keys(localStorage);
+  keys.filter(k => k.startsWith("art:") || (/[?&]refetch/.test(location.search) && k.startsWith("art"))).forEach(k => localStorage.removeItem(k));
+  D.albums.forEach((a,i) => { a.aid = i; if (a.art) return; const c = localStorage.getItem(ckey(a)); if (c !== null){ a.done = true; a.art = c === "-" ? "" : c; } });
+}
+// Optional TMDB posters for movies/shows (only runs if TMDB_KEY is set; cached the same way)
+async function enrichTmdb(){
+  if (!TMDB_KEY) return; let n = 0;
+  for (const x of [...D.movies, ...D.shows]){
+    if (x.art) continue; const key = CK + x.kind + ":" + nrm(x.title) + "|" + x.year; let c = localStorage.getItem(key);
+    if (c === null){
+      try {
+        const t = x.kind === "show" ? "tv" : "movie", y = x.kind === "show" ? "first_air_date_year" : "year";
+        const j = await (await fetch(`https://api.themoviedb.org/3/search/${t}?api_key=${TMDB_KEY}&query=${encodeURIComponent(x.title)}&${y}=${x.year||""}`)).json();
+        c = j.results?.[0]?.poster_path ? "https://image.tmdb.org/t/p/w342" + j.results[0].poster_path : "-";
+        localStorage.setItem(key, c); await sleep(250);
+      } catch(e){ continue; }
     }
-  } catch(e){}
-  if (url) localStorage.setItem(key, url);
-  return url;
-}
-async function enrich(){
-  let n = 0;
-  for (const x of [...D.movies, ...D.shows, ...D.albums]) if (!x.art){ x.art = await findArt(x); n++; if (n % 4 === 0) render(); }
+    if (c !== "-"){ x.art = c; if (++n % 8 === 0) render(); }
+  }
   render();
 }
 
@@ -281,6 +347,7 @@ function render(){
   const genres = [...new Set(pool.map(x => x.genre).filter(Boolean))].sort();
   $("#genre").innerHTML = '<option value="">All genres</option>' + genres.map(g => `<option ${g===S.genre?"selected":""}>${esc(g)}</option>`).join("");
   $("#main").innerHTML = S.view==="diary" ? vDiary() : S.view==="review" ? vReview() : vGrid(S.view);
+  watchAlbums();   // start cover lookups for album cards near the viewport
 }
 $("#nav").onclick = e => { const v = e.target.dataset.v; if (v){ S.view = v; S.genre = ""; render(); } };
 $("#q").oninput = e => { S.q = e.target.value; render(); $("#q").focus(); };
@@ -296,8 +363,10 @@ document.addEventListener("keydown", e => { if (e.key === "Escape") document.que
 
 /* ============ Boot ============ */
 Promise.all([load(URLS.movies), load(URLS.shows), load(URLS.episodes), load(URLS.albums)])
-  .then(([movies, shows, episodes, albums]) => { build({movies, shows, episodes, albums}); render(); enrich(); })
+  .then(([movies, shows, episodes, albums]) => { build({movies, shows, episodes, albums}); applyCache(); render(); enrichTmdb(); })
   .catch(() => { $("#main").innerHTML = '<div class="msg">Couldn’t load your sheets. Check that each tab is published to the web as CSV, then refresh.</div>'; });
 </script>
+</body>
+</html>
 </body>
 </html>
