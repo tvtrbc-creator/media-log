@@ -1,3 +1,6 @@
+
+Index
+ · HTML
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -74,6 +77,7 @@ main{max-width:1040px;margin:0 auto;padding:18px}
 .box h4{margin:16px 0 4px;font-size:14px;color:var(--mt)}
 .eprow{display:flex;gap:10px;padding:5px 0;border-bottom:1px solid var(--ln);font-size:14px}
 .eprow span:nth-child(2){flex:1}
+#cov{position:fixed;right:12px;bottom:12px;z-index:6;background:var(--sf2);color:var(--tx);border:1px solid var(--ln);border-radius:99px;padding:6px 12px;font-size:12px;cursor:pointer}
 @media(max-width:560px){.ent{grid-template-columns:40px 48px 1fr auto}.ent .art{width:48px}}
 @media(prefers-reduced-motion:no-preference){.card .art{transition:border-color .15s}}
 </style>
@@ -88,7 +92,7 @@ main{max-width:1040px;margin:0 auto;padding:18px}
   </div>
 </div></header>
 <main id="main"><div class="msg">Loading your library…</div></main>
-
+ 
 <script>
 /* ============ CONFIG: edit these ============ */
 const URLS = {
@@ -102,7 +106,7 @@ const URLS = {
 // A valid https:// link in "Poster URL" (any tab) always overrides lookups. Text like "Not Found" is treated as empty.
 const TMDB_KEY = "";
 const MONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
-
+ 
 /* ============ Helpers ============ */
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -123,12 +127,12 @@ const fmt = r => r == null ? "–" : (Math.round(r*10)/10).toString();
 const rcol = r => r == null ? "var(--mt)" : r >= 8 ? "var(--hi)" : r >= 6 ? "var(--mid)" : "var(--lo)";
 function load(url){ return new Promise((res, rej) => Papa.parse(url, {download:true, header:true, skipEmptyLines:true,
   transformHeader: norm, complete: r => res(r.data), error: rej})); }
-
+ 
 /* ============ State ============ */
 const D = {movies:[], shows:[], episodes:[], albums:[], diary:[]};
 const S = {view:"diary", q:"", genre:"", sort:"recent", year:new Date().getFullYear()};
 const VIEWS = [["diary","Diary"],["movies","Movies"],["shows","TV Shows"],["albums","Albums"],["review","Month in Review"]];
-
+ 
 /* ============ Build normalized data from the sheets ============ */
 function build(raw){
   D.movies = raw.movies.map(r => ({kind:"movie", title:pick(r,"Title"), sub:pick(r,"Director"), year:pick(r,"Year"), genre:pick(r,"Genre"),
@@ -157,7 +161,7 @@ function build(raw){
   // One unified list for the diary + monthly review
   D.diary = [...D.movies, ...D.albums, ...D.episodes].filter(x => x.date);
 }
-
+ 
 /* ============ Cover art: image if we have one, gradient + initials otherwise ============ */
 function art(x, extra=""){
   let h = 0; for (const c of x.title||x.show||"?") h = (h*31 + c.charCodeAt(0)) >>> 0;
@@ -172,56 +176,88 @@ function art(x, extra=""){
 const cleanUrl = v => /^https?:\/\//i.test(String(v||"").trim()) ? String(v).trim() : "";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const imgTag = u => `<img src="${esc(u)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">`;
-
-/* ============ Album cover lookup (iTunes), verified + cached + paced ============ */
-const GAP_MS = 3200;       // pause between Apple requests (Apple allows roughly 20/min); raise if you ever see 403/429 errors
+ 
+/* ============ Album cover lookup (iTunes): verified, cached, paced ============ */
+let GAP_MS = 1400;         // pause per worker between requests. Auto-doubles if Apple pushes back (403/429), then recovers.
+const WORKERS = 2;         // requests in flight at once (about 85/min total at the default gap)
 const CK = "art2:";        // cache version prefix. Old "art:" entries may hold wrong covers, so they are purged on load.
 const ckey = x => CK + nrm(x.sub) + "|" + nrm(x.title);
-
+ 
 // Normalize for comparing: lowercase, drop accents + punctuation, "&" -> "and". Letters of any script (Korean, Japanese…) are kept.
 const nrm = s => String(s||"").normalize("NFKD").replace(/\p{M}/gu,"").toLowerCase().replace(/&/g," and ").replace(/[^\p{L}\p{N}\s]/gu," ").replace(/\s+/g," ").trim();
-// Edition noise iTunes adds to titles: "(Deluxe Edition)", "[Remastered]", "- EP", "- Single"
-const TAGS = /\s*[\(\[][^\)\]]*(deluxe|edition|version|remaster|expanded|bonus|anniversary|explicit|clean)[^\)\]]*[\)\]]|\s+-\s+(ep|single)\s*$/gi;
-const titleForms = t => [nrm(t) || String(t).toLowerCase().trim(), nrm(String(t).replace(TAGS,""))].filter(Boolean);
-const titleMatch = (a,b) => { const B = titleForms(b); return titleForms(a).some(x => B.includes(x)); };
-// "파란노을 [Parannoul]" -> ["파란노을 parannoul", "파란노을", "parannoul"] so either spelling can match
-function artistNames(s){
-  s = String(s||""); const out = [nrm(s)], m = s.match(/^(.*?)\s*[\[\(](.+?)[\]\)]\s*$/);
-  if (m) out.push(nrm(m[1]), nrm(m[2]));
-  return out.filter(Boolean);
+ 
+// --- Title matching: equal after normalizing, OR same core title where one side only adds an edition tag ---
+const EDITION = /deluxe|edition|version|remaster|expanded|bonus|anniversary|explicit|clean|original|soundtrack|score|\bep\b|single|mixtape|collection|extended|special|platinum|apple music/i;
+const OTHER = /remix|instrumental|live|acoustic|demo|karaoke|tribute|\bpart\b|\bvol|\bpt\b|chapter|side/i;   // these mean a DIFFERENT release
+const splitTitle = t => { const m = String(t).match(/^(.*?)\s*(?:[\(\[]|\s-\s)(.*)$/); return m && m[1].trim() ? {core:m[1], tag:m[2]} : {core:String(t), tag:""}; };
+function titleMatch(a, b){
+  if ((nrm(a) || String(a).toLowerCase().trim()) === (nrm(b) || String(b).toLowerCase().trim())) return true;
+  const A = splitTitle(a), B = splitTitle(b);
+  if (!nrm(A.core) || nrm(A.core) !== nrm(B.core)) return false;
+  // "Blonde" ~ "Blonde (Deluxe)" and "Challengers (Original Score)" ~ "Challengers"; but not "Weezer (Red Album)" ~ "Weezer (Teal Album)" or "X" ~ "X (Part 2)"
+  return [A.tag, B.tag].filter(Boolean).every(t => EDITION.test(t) && !OTHER.test(t));
 }
+ 
+// --- Artist matching: split credits on , & + / x and feat/with, then require every sheet credit to appear in the iTunes credits ---
+const SPLIT = /\s*(?:,|&|\+|\/|;|\bx\b|\band\b|\bfeat\.?|\bft\.?|\bfeaturing\b|\bwith\b|\bvs\.?)\s*/i;
 const noThe = n => n.replace(/^the /,"");
-const credits = n => noThe(n).split(/\s+(?:and|feat|ft|featuring|with|x)\s+/).filter(Boolean);
-// Accept if a sheet name equals the credited artist, or all of its names are among the credited artists (collabs)
-function artistMatch(names, resultArtist){
-  const R = nrm(resultArtist), RP = credits(R);
-  return names.some(c => noThe(c) === noThe(R) || RP.includes(noThe(c)) || credits(c).every(p => RP.includes(p)));
+const credits = s => String(s).replace(/[\[\(].*?[\]\)]/g," ").split(SPLIT).map(nrm).map(noThe).filter(Boolean);
+// "파란노을 [Parannoul]" -> three variants (whole, outside brackets, inside brackets); any one may match
+function artistNames(s){
+  s = String(s||""); const m = s.match(/^(.*?)\s*[\[\(](.+?)[\]\)]\s*$/);
+  return (m ? [s, m[1], m[2]] : [s]).map(v => credits(v)).filter(c => c.length);
 }
-// Returns a 600px cover URL only if BOTH artist and album match one of the top 10 results; otherwise "" (placeholder stays)
-async function lookup(x){
-  const latin = (String(x.sub).match(/[\[\(](.+?)[\]\)]/)||[])[1] || x.sub;   // search with the English name when one is given
-  const res = await fetch("https://itunes.apple.com/search?media=music&entity=album&limit=10&term=" + encodeURIComponent(latin + " " + x.title));
+function artistMatch(variants, resultArtist){
+  const RP = credits(resultArtist);
+  return variants.some(v => v.every(p => RP.includes(p)));     // "Drake" matches "Drake & Future"; "Tyler, The Creator" does not match "Tyler Childers"
+}
+async function itunes(term, limit){
+  const res = await fetch("https://itunes.apple.com/search?media=music&entity=album&country=US&limit=" + limit + "&term=" + encodeURIComponent(term));
+  if (res.status === 403 || res.status === 429){ const e = new Error("rate limited"); e.rate = true; throw e; }
   if (!res.ok) throw new Error("HTTP " + res.status);
-  const names = artistNames(x.sub), hit = ((await res.json()).results||[]).find(a => a.artworkUrl100 && artistMatch(names, a.artistName) && titleMatch(x.title, a.collectionName));
+  return (await res.json()).results || [];
+}
+// Returns a 600px cover URL only if BOTH artist and album match; otherwise "" (placeholder stays)
+async function lookup(x){
+  const variants = artistNames(x.sub), alias = (String(x.sub).match(/[\[\(](.+?)[\]\)]/)||[])[1];   // search with the English alias if given
+  const ok = a => a.artworkUrl100 && artistMatch(variants, a.artistName) && titleMatch(x.title, a.collectionName);
+  const r = await itunes((alias || x.sub) + " " + x.title, 10);
+  let hit = r.find(ok);
+  if (!hit && r.length >= 10){ await sleep(GAP_MS); hit = (await itunes(x.title, 25)).find(ok); }   // crowded results: retry by title alone
   return hit ? hit.artworkUrl100.replace(/\d+x\d+bb/, "600x600bb") : "";
 }
 // Paint a finished lookup into every matching card already on screen (no full re-render)
 function setArt(x, url){
-  x.done = true; if (url) x.art = url;
+  x.done = true; x.busy = false; if (url) x.art = url;
   document.querySelectorAll(`[data-aid="${x.aid}"]`).forEach(el => { el.removeAttribute("data-aid"); if (url) el.insertAdjacentHTML("beforeend", imgTag(url)); });
 }
-// One-at-a-time queue; failures (rate limit/offline) are retried later and never cached as misses
-const Q = {list:[], busy:false, seen:new Set()};
-function enqueue(x){ if (!x || x.art || x.done || Q.seen.has(x.aid)) return; Q.seen.add(x.aid); Q.list.push(x); pump(); }
-async function pump(){
-  if (Q.busy) return; Q.busy = true;
-  while (Q.list.length){
-    const x = Q.list.shift();
-    if (!document.querySelector(`[data-aid="${x.aid}"]`)){ Q.seen.delete(x.aid); continue; }   // scrolled/filtered away: skip, re-queue if it returns
-    try { const url = await lookup(x); localStorage.setItem(ckey(x), url || "-"); setArt(x, url); await sleep(GAP_MS); }
-    catch(e){ x.tries = (x.tries||0) + 1; if (x.tries < 3) Q.list.push(x); else Q.seen.delete(x.aid); await sleep(60000); }
+// Queue: albums scrolled into view jump to the front; everything else fills in behind them in the background (and is cached for next visit)
+const Q = {hi:[], bg:[], seen:new Set(), active:0};
+function enqueue(x){ if (!x || x.art || x.done || Q.seen.has(x.aid)) return; Q.seen.add(x.aid); Q.hi.push(x); kick(); }
+function kick(){ while (Q.active < WORKERS){ Q.active++; work(); } }
+async function work(){
+  for (;;){
+    const x = Q.hi.pop() || Q.bg.shift();                 // newest on-screen album first
+    if (!x) break; if (x.done || x.art || x.busy) continue;
+    x.busy = true;
+    try {
+      const url = await lookup(x); localStorage.setItem(ckey(x), url || "-"); setArt(x, url); status();
+      await sleep(GAP_MS); GAP_MS = Math.max(1400, GAP_MS - 100);
+    } catch(e){                                           // rate limit / offline: back off, retry later, never cache as a miss
+      x.busy = false; x.tries = (x.tries||0) + 1; if (x.tries < 4) Q.bg.push(x);
+      GAP_MS = Math.min(8000, GAP_MS * 2); await sleep(e.rate ? 45000 : 10000);
+    }
   }
-  Q.busy = false;
+  Q.active--;
+}
+// Small progress pill (bottom-right). Click it to download the list of albums with no cover, handy for filling "Poster URL" by hand.
+function status(){
+  let el = $("#cov"); if (!el){ el = document.createElement("button"); el.id = "cov"; el.title = "Download albums with no cover found";
+    el.onclick = () => { const rows = D.albums.filter(a => a.done && !a.art).map(a => [a.sub, a.title].map(v => '"' + String(v).replace(/"/g,'""') + '"').join(","));
+      const u = URL.createObjectURL(new Blob(["Artist,Album\n" + rows.join("\n")], {type:"text/csv"})); const l = document.createElement("a"); l.href = u; l.download = "albums-without-covers.csv"; l.click(); };
+    document.body.appendChild(el); }
+  const have = D.albums.filter(a => a.art).length, miss = D.albums.filter(a => a.done && !a.art).length, left = D.albums.length - have - miss;
+  el.textContent = `Album covers: ${have} found · ${miss} not found` + (left > 0 ? ` · ${left} to go` : " · done");
 }
 // Only albums that scroll near the viewport get looked up (so 2,300 albums never fire at once)
 let IO;
@@ -236,6 +272,8 @@ function applyCache(){
   const keys = Object.keys(localStorage);
   keys.filter(k => k.startsWith("art:") || (/[?&]refetch/.test(location.search) && k.startsWith("art"))).forEach(k => localStorage.removeItem(k));
   D.albums.forEach((a,i) => { a.aid = i; if (a.art) return; const c = localStorage.getItem(ckey(a)); if (c !== null){ a.done = true; a.art = c === "-" ? "" : c; } });
+  Q.bg = D.albums.filter(a => !a.art && !a.done);   // background fill list (on-screen albums still jump the line)
+  status();
 }
 // Optional TMDB posters for movies/shows (only runs if TMDB_KEY is set; cached the same way)
 async function enrichTmdb(){
@@ -254,7 +292,7 @@ async function enrichTmdb(){
   }
   render();
 }
-
+ 
 /* ============ Filtering / sorting ============ */
 function visible(list){
   const q = S.q.toLowerCase();
@@ -267,7 +305,7 @@ function visible(list){
 const rtHtml = x => `<div class="rt" style="color:${rcol(x.rating)}">${fmt(x.rating)}</div>`;
 const badge = x => x.kind==="movie" ? '<span class="badge b-movie">Movie</span>' : x.kind==="ep" ? '<span class="badge b-ep">TV Episode</span>' : '<span class="badge b-album">Album</span>';
 const epName = x => `${x.show} - S${x.season||"?"}E${x.ep||"?"}${x.title ? ": " + x.title : ""}`;
-
+ 
 /* ============ Views ============ */
 function vDiary(){
   const list = visible(D.diary); if (!list.length) return '<div class="msg">No entries match. Try clearing the search or genre filter.</div>';
@@ -317,7 +355,7 @@ function vReview(){
   }
   return h + "</div>";
 }
-
+ 
 /* ============ Modals ============ */
 function openModal(html){
   const o = document.createElement("div"); o.className = "ov";
@@ -337,7 +375,7 @@ function detail(x){
   if (x.notes) body += `<h4>Notes</h4><div>${esc(x.notes)}</div>`;
   openModal(head + body);
 }
-
+ 
 /* ============ Render + events ============ */
 function render(){
   $("#nav").innerHTML = VIEWS.map(v => `<button data-v="${v[0]}" class="${S.view===v[0]?"on":""}">${v[1]}</button>`).join("");
@@ -360,13 +398,12 @@ $("#main").addEventListener("click", e => {
   else if (c) detail(D[c.dataset.k][+c.dataset.i]);
 });
 document.addEventListener("keydown", e => { if (e.key === "Escape") document.querySelector(".ov")?.remove(); });
-
+ 
 /* ============ Boot ============ */
 Promise.all([load(URLS.movies), load(URLS.shows), load(URLS.episodes), load(URLS.albums)])
-  .then(([movies, shows, episodes, albums]) => { build({movies, shows, episodes, albums}); applyCache(); render(); enrichTmdb(); })
+  .then(([movies, shows, episodes, albums]) => { build({movies, shows, episodes, albums}); applyCache(); render(); kick(); enrichTmdb(); })
   .catch(() => { $("#main").innerHTML = '<div class="msg">Couldn’t load your sheets. Check that each tab is published to the web as CSV, then refresh.</div>'; });
 </script>
 </body>
 </html>
-</body>
-</html>
+ 
